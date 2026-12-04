@@ -14,7 +14,7 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from core.config import WARP_ROTATOR_URL
 from core.db import get_recent_ips, load_all_usage
 from core.metrics import STARTUP_TIME, metrics
-from rotator import get_ip_location, get_public_ip, rotation_count
+from rotator import get_effective_public_ip, get_ip_location, rotation_count
 from services.discovery import get_discovered_models
 
 router = APIRouter()
@@ -53,7 +53,7 @@ async def get_metrics(request: Request):
         return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
     # JSON metrics for test.py and dashboard
-    ip = get_public_ip()
+    ip = get_effective_public_ip()
     loc = get_ip_location(ip) if ip != "Unknown" else {}
     models = get_discovered_models()
     return {
@@ -80,7 +80,7 @@ async def dashboard(request: Request):
 
 @router.get("/dashboard/stats")
 async def dashboard_stats():
-    ip = get_public_ip()
+    ip = get_effective_public_ip()
     loc = get_ip_location(ip) if ip != "Unknown" else {}
     models = get_discovered_models()
     warp_status = await asyncio.to_thread(_get_warp_status)

@@ -4,6 +4,7 @@ import logging
 import os
 import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -13,6 +14,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+
+from core.logging_setup import configure_logging
 
 # -----------------------------------------------------------------------------
 # Configuration
@@ -34,6 +37,10 @@ _proxy_pool: List[str] = []
 _proxy_index = 0
 _proxy_lock = threading.Lock()
 _last_proxy_mtime: float = 0.0
+
+configure_logging()
+log = logging.getLogger("rotator")
+
 
 def load_proxy_list(force: bool = False) -> None:
     """Load proxy list from file and environment variable with hot-reloading."""
@@ -74,21 +81,7 @@ def load_proxy_list(force: bool = False) -> None:
         _proxy_index = 0
         if _proxy_pool:
             log.info(f"Loaded {len(_proxy_pool)} proxies into rotation pool.")
-        if False:
-            lines = []
-            for p in PROXY_LIST_ENV.split(","):
-                p = p.strip()
-                if p:
-                    if "://" not in p:
-                        p = f"http://{p}"
-                    lines.append(p)
-            _proxy_pool = list(dict.fromkeys(lines))
-            _proxy_index = 0
-            if _proxy_pool:
-                log.info(f"Loaded {len(_proxy_pool)} proxies into rotation pool.")
-        else:
-            _proxy_pool = []
-            _proxy_index = 0
+
 
 def get_next_proxy() -> Optional[Dict[str, str]]:
     """Get the next proxy from the pool in round-robin fashion."""
@@ -101,30 +94,6 @@ def get_next_proxy() -> Optional[Dict[str, str]]:
         _proxy_index += 1
         return {"http": proxy_url, "https": proxy_url}
 
-class JSONFormatter(logging.Formatter):
-    def format(self, record: logging.LogRecord) -> str:
-        log_entry = {
-            "timestamp": self.formatTime(record, self.datefmt or "%Y-%m-%dT%H:%M:%S"),
-            "level": record.levelname,
-            "logger": record.name,
-            "message": record.getMessage(),
-        }
-        if record.exc_info and record.exc_info[0]:
-            log_entry["exception"] = self.formatException(record.exc_info)
-        return json.dumps(log_entry)
-
-LOG_FORMAT = os.environ.get("LOG_FORMAT", "text").lower()
-if LOG_FORMAT == "json":
-    _handler = logging.StreamHandler()
-    _handler.setFormatter(JSONFormatter())
-    logging.basicConfig(level=logging.INFO, handlers=[_handler])
-else:
-    logging.basicConfig(
-        format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
-        level=logging.INFO,
-        datefmt="%Y-%m-%d %H:%M:%S",
-    )
-log = logging.getLogger("rotator")
 
 rotation_lock = threading.Lock()
 active_flows_count = 0
@@ -137,22 +106,28 @@ FLOW_LEASE_DB_PATH = Path(os.environ.get("METRICS_DB_PATH", str(DEFAULT_DATA_DIR
 # Helpers
 # -----------------------------------------------------------------------------
 def has_active_flow_leases() -> bool:
-    """Read proxy-owned stream leases from the shared metrics database."""
+    """Read proxy-owned stream leases from the shared metrics database.
+
+    The proxy process owns lease rows; this rotator only reads them. A missing
+    table means no lease has ever been recorded, so rotation is safe.
+    """
     if not FLOW_LEASE_DB_PATH.exists():
         return False
     try:
         conn = sqlite3.connect(str(FLOW_LEASE_DB_PATH), timeout=5)
         try:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS active_flow_leases ("
+                "token TEXT PRIMARY KEY, expires_at REAL NOT NULL)"
+            )
             conn.execute("DELETE FROM active_flow_leases WHERE expires_at <= ?", (time.time(),))
+            conn.commit()
             row = conn.execute("SELECT 1 FROM active_flow_leases LIMIT 1").fetchone()
             return row is not None
         finally:
             conn.close()
     except sqlite3.OperationalError as exc:
-        # During proxy startup the table may not exist yet; never turn a DB
-        # read race into an unguarded rotation.
-        if "no such table" not in str(exc).lower():
-            log.warning("Unable to inspect active stream leases: %s", exc)
+        log.warning("Unable to inspect active stream leases, skipping rotation: %s", exc)
         return True
 
 
@@ -213,6 +188,29 @@ def get_public_ip_via_proxy(proxy: Dict[str, str]) -> Optional[str]:
 
 ip_history: List[Dict[str, Any]] = []
 
+WARP_SOCKS_PROXY = os.environ.get("WARP_SOCKS_PROXY", "socks5h://127.0.0.1:40000")
+
+
+def get_effective_public_ip() -> Optional[str]:
+    """Public IP the proxy server actually egresses from.
+
+    When WARP runs in proxy mode the upstream traffic leaves through the local
+    SOCKS listener, so measuring the direct interface IP would always report the
+    ISP address and every rotation would look like a failure.
+    """
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(0.5)
+            socks_live = s.connect_ex(("127.0.0.1", 40000)) == 0
+    except OSError:
+        socks_live = False
+    if socks_live:
+        ip = get_public_ip_via_proxy({"http": WARP_SOCKS_PROXY, "https": WARP_SOCKS_PROXY})
+        if ip:
+            return ip
+    return get_public_ip()
+
+
 def get_ip_location(ip: str) -> Dict[str, str]:
     """Fetches country, flag emoji, and location details for a given IP."""
     if not ip:
@@ -272,6 +270,57 @@ def get_warp_bin() -> str:
 # -----------------------------------------------------------------------------
 # WARP Controller with IP Verification & Auto-Recycle Trigger
 # -----------------------------------------------------------------------------
+def wait_for_warp_connected(warp_bin: str, timeout_seconds: int = 45) -> bool:
+    """Block until warp-cli actually reports a connected tunnel.
+
+    `warp-cli connect` returns success immediately while the tunnel is still
+    negotiating. Measuring the egress IP during that window reads the plain ISP
+    address, which made every rotation look like a no-op (and triggered a
+    pointless extra registration churn).
+    """
+    deadline = time.time() + timeout_seconds
+    while time.time() < deadline:
+        probe = subprocess.run(
+            [warp_bin, "--accept-tos", "status"],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        combined = f"{probe.stdout}{probe.stderr}".lower()
+        if "connected" in combined and "unable" not in combined:
+            return True
+        time.sleep(1)
+    log.warning("WARP did not report a connected tunnel within %ss", timeout_seconds)
+    return False
+
+
+def ensure_warp_registration(warp_bin: str) -> bool:
+    """Make sure warp-cli has a usable registration and proxy mode.
+
+    Deleting the registration is what forces a fresh WARP egress IP, but if the
+    replacement call fails (Cloudflare throttles new registrations) the client is
+    left with no tunnel at all. Recover in that case so the proxy keeps working.
+    """
+    probe = subprocess.run(
+        [warp_bin, "--accept-tos", "registration", "show"],
+        capture_output=True, text=True, timeout=15, check=False,
+    )
+    combined = f"{probe.stdout}{probe.stderr}".lower()
+    if "missing registration" in combined or "registration missing" in combined or probe.returncode != 0:
+        log.warning("WARP registration unavailable; creating a new one...")
+        created = subprocess.run(
+            [warp_bin, "--accept-tos", "registration", "new"],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        if created.returncode != 0:
+            log.error("Failed to create WARP registration: %s", (created.stderr or created.stdout).strip()[:200])
+            return False
+    if not Path("/.dockerenv").exists():
+        subprocess.run(
+            [warp_bin, "--accept-tos", "mode", "proxy"],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+    return True
+
+
 def rotate_warp(reason: str = "Triggered") -> bool:
     global _current_ip, rotation_count
     with rotation_lock:
@@ -280,7 +329,7 @@ def rotate_warp(reason: str = "Triggered") -> bool:
                 log.info("IP rotation skipped — an active streaming flow lease is in progress.")
                 return False
 
-            old_ip = _current_ip or get_public_ip()
+            old_ip = _current_ip or get_effective_public_ip()
             log.info(f"Initiating guaranteed IP rotation... (Reason: {reason} | Current IP: {old_ip})")
 
             # Try local WARP CLI rotation first
@@ -299,8 +348,15 @@ def rotate_warp(reason: str = "Triggered") -> bool:
                             chk = subprocess.run([warp_bin, "--accept-tos", "registration", "show"], capture_output=True, text=True, check=False)
                             if "Missing registration" in chk.stderr or "Missing registration" in chk.stdout:
                                 break
-                        subprocess.run([warp_bin, "--accept-tos", "registration", "new"], capture_output=True, text=True, timeout=10, check=False)
+                        created = subprocess.run([warp_bin, "--accept-tos", "registration", "new"], capture_output=True, text=True, timeout=30, check=False)
                         time.sleep(0.5)
+                        if created.returncode != 0:
+                            log.error(
+                                "WARP registration creation failed (%s); restoring previous registration state.",
+                                (created.stderr or created.stdout).strip()[:200],
+                            )
+                            ensure_warp_registration(warp_bin)
+                            break
                         if not Path("/.dockerenv").exists():
                             subprocess.run([warp_bin, "--accept-tos", "mode", "proxy"], capture_output=True, text=True, timeout=10, check=False)
                             time.sleep(0.3)
@@ -308,9 +364,16 @@ def rotate_warp(reason: str = "Triggered") -> bool:
                         res = subprocess.run([warp_bin, "--accept-tos", "connect"], capture_output=True, text=True, timeout=10, check=False)
 
                         if res.returncode == 0:
-                            time.sleep(3)
-                            new_ip = get_public_ip()
+                            wait_for_warp_connected(warp_bin)
+                            new_ip = get_effective_public_ip()
 
+                            direct_ip = get_public_ip()
+                            if new_ip and new_ip == direct_ip:
+                                log.warning(
+                                    "Attempt %s: egress fell back to the direct ISP IP (%s); tunnel not active yet, retrying.",
+                                    attempt, direct_ip,
+                                )
+                                new_ip = None
                             if new_ip and new_ip != old_ip:
                                 _current_ip = new_ip
                                 rotation_count += 1
@@ -328,13 +391,13 @@ def rotate_warp(reason: str = "Triggered") -> bool:
                                     ip_history.pop(0)
 
                                 try:
-                                    db_path = Path(os.environ.get("METRICS_DB_PATH", "/app/data/metrics.db"))
+                                    db_path = FLOW_LEASE_DB_PATH
                                     if db_path.exists():
                                         conn = sqlite3.connect(str(db_path))
                                         cursor = conn.cursor()
                                         cursor.execute(
-                                            "INSERT INTO ip_history (ip, country, flag, timestamp, reason) VALUES (?, ?, ?, ?, ?)",
-                                            (new_ip, loc.get("country", "Unknown"), loc.get("flag", "🌐"), timestamp_str, reason)
+                                            "INSERT INTO ip_history (ip, country, city, flag, timestamp) VALUES (?, ?, ?, ?, ?)",
+                                            (new_ip, loc.get("country", "Unknown"), loc.get("city", ""), loc.get("flag", "🌐"), timestamp_str)
                                         )
                                         conn.commit()
                                         conn.close()
@@ -358,6 +421,14 @@ def rotate_warp(reason: str = "Triggered") -> bool:
                         time.sleep(1)
             else:
                 log.warning("WARP CLI not available locally. Trying remote rotator service...")
+
+            # Never leave the host without a working tunnel after a failed cycle.
+            if shutil.which(get_warp_bin()) or os.path.exists(get_warp_bin()):
+                ensure_warp_registration(get_warp_bin())
+                subprocess.run(
+                    [get_warp_bin(), "--accept-tos", "connect"],
+                    capture_output=True, text=True, timeout=15, check=False,
+                )
 
             # Try remote rotator service as fallback
             rotator_endpoints = ["http://warp-rotator:8001/rotate", "http://127.0.0.1:8001/rotate"]
@@ -484,22 +555,19 @@ def start_rotator_http_server():
         log.error(f"Failed to start rotator HTTP listener: {e}")
 
 def _cleanup_warp():
-    warp_bin = get_warp_bin()
-    if not shutil.which(warp_bin) and not os.path.exists(warp_bin):
-        return
-    log.info("Disconnecting WARP and cleaning up...")
-    try:
-        subprocess.run([warp_bin, "--accept-tos", "disconnect"], capture_output=True, text=True, timeout=10, check=False)
-        subprocess.run([warp_bin, "--accept-tos", "registration", "delete"], capture_output=True, text=True, timeout=10, check=False)
-    except Exception as e:
-        log.warning(f"Error during WARP cleanup: {e}")
-    log.info("WARP cleanup complete.")
+    """Leaves the WARP tunnel untouched on shutdown.
+
+    The proxy server egresses through this tunnel, so disconnecting here strands
+    every subsequent request on the bare ISP address. Rotation owns the tunnel
+    lifecycle; stopping the rotator must not tear it down.
+    """
+    log.info("Rotator stopping; WARP tunnel left connected for the proxy.")
 
 def main() -> None:
     elevate()
     load_proxy_list()
     global _current_ip
-    _current_ip = get_public_ip()
+    _current_ip = get_effective_public_ip()
     log.info(f"Starting IP Rotator Node... Initial Verified Public IP: {_current_ip}")
 
     stop_event = threading.Event()

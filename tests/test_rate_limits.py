@@ -40,7 +40,12 @@ class RateLimitClassificationTests(unittest.TestCase):
         category, _, _ = classify_upstream_429(response)
         self.assertEqual(category, "rate_limit")
 
-    def test_missing_lease_table_blocks_rotation_conservatively(self):
+    def test_missing_lease_table_allows_rotation(self):
+        """"A lease table that was never created means no stream is running.
+
+        Blocking rotation in that case made the rotator permanently inert, since
+        nothing in this codebase writes lease rows.
+        """
         with TemporaryDirectory() as directory:
             original_path = rotator.FLOW_LEASE_DB_PATH
             try:
@@ -48,7 +53,45 @@ class RateLimitClassificationTests(unittest.TestCase):
                 self.assertFalse(rotator.has_active_flow_leases())
                 connection = rotator.sqlite3.connect(str(rotator.FLOW_LEASE_DB_PATH))
                 connection.close()
+                self.assertFalse(rotator.has_active_flow_leases())
+            finally:
+                rotator.FLOW_LEASE_DB_PATH = original_path
+
+    def test_active_lease_blocks_rotation(self):
+        with TemporaryDirectory() as directory:
+            original_path = rotator.FLOW_LEASE_DB_PATH
+            try:
+                rotator.FLOW_LEASE_DB_PATH = Path(directory) / "metrics.db"
+                connection = rotator.sqlite3.connect(str(rotator.FLOW_LEASE_DB_PATH))
+                connection.execute(
+                    "CREATE TABLE active_flow_leases (token TEXT PRIMARY KEY, expires_at REAL NOT NULL)"
+                )
+                connection.execute(
+                    "INSERT INTO active_flow_leases VALUES (?, ?)",
+                    ("live", rotator.time.time() + 300),
+                )
+                connection.commit()
+                connection.close()
                 self.assertTrue(rotator.has_active_flow_leases())
+            finally:
+                rotator.FLOW_LEASE_DB_PATH = original_path
+
+    def test_expired_lease_does_not_block_rotation(self):
+        with TemporaryDirectory() as directory:
+            original_path = rotator.FLOW_LEASE_DB_PATH
+            try:
+                rotator.FLOW_LEASE_DB_PATH = Path(directory) / "metrics.db"
+                connection = rotator.sqlite3.connect(str(rotator.FLOW_LEASE_DB_PATH))
+                connection.execute(
+                    "CREATE TABLE active_flow_leases (token TEXT PRIMARY KEY, expires_at REAL NOT NULL)"
+                )
+                connection.execute(
+                    "INSERT INTO active_flow_leases VALUES (?, ?)",
+                    ("stale", rotator.time.time() - 60),
+                )
+                connection.commit()
+                connection.close()
+                self.assertFalse(rotator.has_active_flow_leases())
             finally:
                 rotator.FLOW_LEASE_DB_PATH = original_path
 
