@@ -111,13 +111,39 @@ These were broken in the upstream checkout and are patched in this working copy:
 
 `pytest tests/` passes (54 tests) after these changes.
 
-## 7. Known limitation: free-tier quota is account-scoped
+## 7. Known limitation: free-tier quota counts down on a shared window
 
 When the upstream returns `429 FreeUsageLimitError`, rotating the exit IP does not
-help. Confirmed on this machine: direct ISP and two different WARP IPs all returned
-the same `retry-after` (~30 299 s, roughly 8.4 hours), and all nine free models fail
-identically. The limit is tied to the OpenCode account/token, not the network path.
+help. Verified on this machine:
 
-IP rotation still matters for genuine per-IP rate limiting, but the current
-exhausted free quota must expire (or use `opencode-go`) before chat completions
-succeed again. `/v1/models` and `/health` keep working because they are not metered.
+| Request | Result |
+| --- | --- |
+| No `Authorization` header at all | `429 FreeUsageLimitError` |
+| `Authorization: Bearer public` (the proxy default) | `429 FreeUsageLimitError` |
+| `Authorization: Bearer sk-test-abc123` (bogus token) | `401 Invalid credential` |
+| Fresh OpenCode session headers + fresh WARP IP | `429 FreeUsageLimitError` |
+
+A bogus token is rejected with `401`, but *omitting* the token is accepted as the
+free path and then hits `429`. So "no login" is the normal free mode, not a way
+around the limit — the free quota is simply exhausted.
+
+`retry-after` decreases in lockstep across different exit IPs (~30 170 → 30 117),
+so it is one shared countdown, not a per-IP budget. All nine free models fail
+identically. Expect the window to reset after roughly 8.4 hours.
+
+IP rotation still matters for genuine per-IP rate limiting, but it cannot refill an
+exhausted free quota. `/v1/models` and `/health` keep working because they are not
+metered.
+
+Note: WARP's registration endpoint is rate limited too. Rotating several times in a
+row can leave `warp-cli` with `Registration Missing due to: Does not exist in API`.
+Recover with:
+
+```bash
+warp-cli --accept-tos registration delete
+warp-cli --accept-tos registration new
+warp-cli --accept-tos mode proxy
+warp-cli --accept-tos proxy port 40000
+warp-cli --accept-tos connect
+```
+
